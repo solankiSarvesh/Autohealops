@@ -1,0 +1,36 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+ENV/
+dist/
+*.egg-info/
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Sensitive credentials & configs
+.env
+*.env
+backend/.env
+knowledge/mongo_config.json
+knowledge/slack_config.json
+
+# Databases and persistent logs
+*.db
+*.sqlite3
+*.log
+api.log
+frontend.log
+orchestrator.log
+watchdog.log
+uvicorn*.log
+
+# Minikube and OS artifacts
+.minikube/
+.DS_Store

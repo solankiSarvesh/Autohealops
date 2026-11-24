@@ -1,0 +1,51 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: "3.12"
+    - name: Install dependencies
+      run: |
+        cd demo-app
+        pip install -r requirements.txt
+        pip install httpx pytest
+    - name: Run Tests
+      run: |
+        cd demo-app
+        pytest tests/
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Build Docker Image
+      run: |
+        cd demo-app
+        docker build -t demo-app:latest .
+        
+    - name: Set up Kubernetes (Minikube)
+      uses: manusa/actions-setup-minikube@v2.8.0
+      with:
+        minikube version: 'v1.39.0'
+        kubernetes version: 'v1.37.0'
+        
+    - name: Deploy to Kubernetes
+      run: |
+        minikube image load demo-app:latest
+        cd k8s/config
+        kubectl apply -f demo-app-deployment.yaml
+        kubectl apply -f demo-app-service.yaml
+        kubectl rollout status deployment/demo-app --timeout=60s

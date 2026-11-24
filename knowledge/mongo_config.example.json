@@ -1,0 +1,4 @@
+{
+  "mongo_uri": "mongodb+srv://<USERNAME>:<PASSWORD>@cluster0.qjcsjtj.mongodb.net/autohealops?retryWrites=true&w=majority",
+  "db_name": "autohealops"
+}

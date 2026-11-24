@@ -1,0 +1,11 @@
+{
+  "bot_token": "xoxb-YOUR_SLACK_BOT_TOKEN",
+  "app_token": "xapp-YOUR_SLACK_APP_TOKEN",
+  "channel": "#devops-alerts",
+  "webhook_url": "",
+  "team_roles": {
+    "developers": ["developer", "dev_user", "devops_eng", "solankiSarvesh", "vboxuser"],
+    "managers": ["manager", "mgr_user", "eng_lead", "admin"],
+    "simulation_mode": true
+  }
+}
