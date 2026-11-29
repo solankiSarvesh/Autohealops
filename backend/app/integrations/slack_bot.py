@@ -289,6 +289,24 @@ def _run_socket_mode():
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
 
+            # Dynamic config reload and role validation
+            cur_config = load_slack_config()
+            team_cfg = cur_config.get("team_roles", {})
+            sim_mode = team_cfg.get("simulation_mode", True)
+            devs = team_cfg.get("developers", [])
+
+            if not sim_mode and devs and "*" not in devs:
+                if user_name not in devs and user_id not in devs:
+                    try:
+                        client.chat_postEphemeral(
+                            channel=channel_id,
+                            user=user_id,
+                            text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Developer* role required for Stage 1 Technical Review."
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to post ephemeral warning: {ex}")
+                    return
+
             print(f"[SlackBot] Stage 1 Developer Review passed for {incident_id} by @{user_name} ({user_id})")
 
             incidents = get_collection("incidents")
@@ -375,11 +393,13 @@ def _run_socket_mode():
                 except Exception:
                     diag = {}
 
-            # SOC 2 / Separation of Duties check
-            team_cfg = config.get("team_roles", {})
+            # Dynamic config reload
+            cur_config = load_slack_config()
+            team_cfg = cur_config.get("team_roles", {})
             sim_mode = team_cfg.get("simulation_mode", True)
             dev_uid = ((inc.get("approval_chain") or {}).get("developer") or {}).get("user_id")
 
+            # 1. SOC 2 / Separation of Duties check
             if not sim_mode and dev_uid and dev_uid == user_id:
                 try:
                     client.chat_postEphemeral(
@@ -390,6 +410,20 @@ def _run_socket_mode():
                 except Exception as ex:
                     logger.warning(f"Failed to post ephemeral warning: {ex}")
                 return
+
+            # 2. Manager Role Verification
+            mgrs = team_cfg.get("managers", [])
+            if not sim_mode and mgrs and "*" not in mgrs:
+                if user_name not in mgrs and user_id not in mgrs:
+                    try:
+                        client.chat_postEphemeral(
+                            channel=channel_id,
+                            user=user_id,
+                            text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Engineering Manager / CAB* role required for Stage 2 Production Authorization."
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to post ephemeral warning: {ex}")
+                    return
 
             print(f"[SlackBot] Stage 2 Manager CAB Authorization granted for {incident_id} by @{user_name} ({user_id})")
 
@@ -462,6 +496,26 @@ def _run_socket_mode():
 
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
+
+            # Dynamic config reload and permission check
+            cur_config = load_slack_config()
+            team_cfg = cur_config.get("team_roles", {})
+            sim_mode = team_cfg.get("simulation_mode", True)
+            devs = team_cfg.get("developers", [])
+            mgrs = team_cfg.get("managers", [])
+            authorized = set(devs + mgrs)
+
+            if not sim_mode and authorized and "*" not in authorized:
+                if user_name not in authorized and user_id not in authorized:
+                    try:
+                        client.chat_postEphemeral(
+                            channel=channel_id,
+                            user=user_id,
+                            text=f"⚠️ *Access Denied:* <@{user_id}> does not have operational permissions to dismiss or reject incidents."
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to post ephemeral warning: {ex}")
+                    return
 
             incidents = get_collection("incidents")
             inc = incidents.find_one({"id": incident_id}) if incident_id else None
