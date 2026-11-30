@@ -17,7 +17,6 @@ spec:
       containers:
       - name: demo-app
         image: demo-app:latest
-        command: ["/bin/sh", "-c", "fake-command"]
         imagePullPolicy: Never
         ports:
         - containerPort: 8000

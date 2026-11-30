@@ -205,7 +205,10 @@ function MonitoringTab({ apiUrl }) {
   useEffect(() => {
     fetchStatus()
     runNagiosCheck()
-    const intv = setInterval(fetchStatus, 3000)
+    const intv = setInterval(() => {
+      fetchStatus()
+      runNagiosCheck()
+    }, 4000)
     return () => clearInterval(intv)
   }, [])
 
@@ -280,7 +283,7 @@ function MonitoringTab({ apiUrl }) {
         </div>
         <div style={s.card}>
           <p style={s.cardLabel}>Architecture</p>
-          <p style={{...s.cardValue, fontSize: '20px', color: '#ff6b6b', paddingTop: '6px'}}>Unified Pane</p>
+          <p style={{...s.cardValue, fontSize: '20px', color: '#a78bfa', paddingTop: '6px'}}>Unified Pane</p>
           <p style={{color: '#666', fontSize: '11px', margin: '4px 0 0'}}>Eliminates Grafana dashboard fatigue</p>
         </div>
       </div>
@@ -347,7 +350,7 @@ function MonitoringTab({ apiUrl }) {
               style={{
                 ...s.btn, 
                 flex: 'none', 
-                background: '#ff6b6b', 
+                background: '#0284c7', 
                 color: '#fff', 
                 padding: '8px 14px', 
                 fontSize: '12px'

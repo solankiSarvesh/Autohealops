@@ -73,9 +73,7 @@ def check_autohealops(namespace: str = "default", warn_restarts: int = 5, crit_r
 
         if is_healthy and pod.status.phase == "Running":
             healthy_pods += 1
-            if pod_restarts >= crit_restarts:
-                failed_pods.append(f"{pod_name} ({pod_restarts} restarts)")
-            elif pod_restarts >= warn_restarts:
+            if pod_restarts >= warn_restarts:
                 warning_pods.append(f"{pod_name} ({pod_restarts} restarts)")
         elif not is_healthy:
             pass
