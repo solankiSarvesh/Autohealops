@@ -36,6 +36,40 @@ def load_slack_config() -> Dict[str, Any]:
             logger.warning(f"Failed to read slack_config.json: {e}")
     return config
 
+def is_user_developer(user_id: str, user_name: str, team_cfg: dict) -> bool:
+    """Check if the user has Developer permissions based on Slack ID or handle."""
+    if team_cfg.get("simulation_mode", False):
+        return True
+    devs = team_cfg.get("developers", [])
+    if not devs or "*" in devs:
+        return True
+    u_id_clean = (user_id or "").strip()
+    u_name_clean = (user_name or "").strip().lower()
+    for d in devs:
+        d_clean = str(d).strip()
+        if u_id_clean and d_clean == u_id_clean:
+            return True
+        if u_name_clean and d_clean.lower() == u_name_clean:
+            return True
+    return False
+
+def is_user_manager(user_id: str, user_name: str, team_cfg: dict) -> bool:
+    """Check if the user has Manager/CAB permissions based on Slack ID or handle."""
+    if team_cfg.get("simulation_mode", False):
+        return True
+    mgrs = team_cfg.get("managers", [])
+    if not mgrs or "*" in mgrs:
+        return True
+    u_id_clean = (user_id or "").strip()
+    u_name_clean = (user_name or "").strip().lower()
+    for m in mgrs:
+        m_clean = str(m).strip()
+        if u_id_clean and m_clean == u_id_clean:
+            return True
+        if u_name_clean and m_clean.lower() == u_name_clean:
+            return True
+    return False
+
 def build_incident_blocks(
     incident_id: str, 
     pod_name: str, 
@@ -127,7 +161,7 @@ def build_incident_blocks(
                     },
                     "style": "danger",
                     "value": incident_id,
-                    "action_id": f"dismiss_{incident_id}"
+                    "action_id": f"dev_reject_{incident_id}"
                 }
             ]
         })
@@ -190,11 +224,13 @@ def build_incident_blocks(
         })
     elif stage == "REJECTED":
         reject_by = (approval_chain or {}).get("rejected_by", "Engineer")
+        reject_role = (approval_chain or {}).get("rejected_role", "")
+        role_label = f" ({reject_role})" if reject_role else ""
         blocks.append({
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"❌ *Status: DEPLOYMENT REJECTED* by <@{reject_by}>\n_Remediation canceled and logged in AutoHealOps audit trail._"
+                "text": f"❌ *Status: DEPLOYMENT REJECTED* by <@{reject_by}>{role_label}\n_Remediation canceled and logged in AutoHealOps audit trail._"
             }
         })
 
@@ -289,23 +325,20 @@ def _run_socket_mode():
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
 
-            # Dynamic config reload and role validation
+            # Dynamic config reload and role validation (ONLY Developers can approve at Stage 1)
             cur_config = load_slack_config()
             team_cfg = cur_config.get("team_roles", {})
-            sim_mode = team_cfg.get("simulation_mode", True)
-            devs = team_cfg.get("developers", [])
 
-            if not sim_mode and devs and "*" not in devs:
-                if user_name not in devs and user_id not in devs:
-                    try:
-                        client.chat_postEphemeral(
-                            channel=channel_id,
-                            user=user_id,
-                            text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Developer* role required for Stage 1 Technical Review."
-                        )
-                    except Exception as ex:
-                        logger.warning(f"Failed to post ephemeral warning: {ex}")
-                    return
+            if not is_user_developer(user_id, user_name, team_cfg):
+                try:
+                    client.chat_postEphemeral(
+                        channel=channel_id,
+                        user=user_id,
+                        text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Developer* role required for Stage 1 Technical Review. Managers and unassigned members cannot approve or dismiss incidents at Stage 1."
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to post ephemeral warning: {ex}")
+                return
 
             print(f"[SlackBot] Stage 1 Developer Review passed for {incident_id} by @{user_name} ({user_id})")
 
@@ -411,19 +444,17 @@ def _run_socket_mode():
                     logger.warning(f"Failed to post ephemeral warning: {ex}")
                 return
 
-            # 2. Manager Role Verification
-            mgrs = team_cfg.get("managers", [])
-            if not sim_mode and mgrs and "*" not in mgrs:
-                if user_name not in mgrs and user_id not in mgrs:
-                    try:
-                        client.chat_postEphemeral(
-                            channel=channel_id,
-                            user=user_id,
-                            text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Engineering Manager / CAB* role required for Stage 2 Production Authorization."
-                        )
-                    except Exception as ex:
-                        logger.warning(f"Failed to post ephemeral warning: {ex}")
-                    return
+            # 2. Manager Role Verification (ONLY Managers can approve at Stage 2)
+            if not is_user_manager(user_id, user_name, team_cfg):
+                try:
+                    client.chat_postEphemeral(
+                        channel=channel_id,
+                        user=user_id,
+                        text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Engineering Manager / CAB* role required for Stage 2 Production Authorization. Developers and unassigned members cannot approve or reject incidents at Stage 2."
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to post ephemeral warning: {ex}")
+                return
 
             print(f"[SlackBot] Stage 2 Manager CAB Authorization granted for {incident_id} by @{user_name} ({user_id})")
 
@@ -479,44 +510,7 @@ def _run_socket_mode():
             except Exception as e:
                 logger.error(f"Error posting manager approval thread note: {e}")
 
-        # 3. Rejection Handlers (Developer Reject, Manager Reject, Dismiss)
-        @app.action(re.compile(r"^(dev_reject|mgr_reject|dismiss).*"))
-        def handle_rejections(ack, body, client):
-            ack()
-            user_name = body.get("user", {}).get("name", "engineer")
-            user_id = body.get("user", {}).get("id", "")
-            action = body.get("actions", [{}])[0]
-            incident_id = action.get("value")
-            act_id = action.get("action_id", "")
-            if not incident_id:
-                for prefix in ["dev_reject_", "mgr_reject_", "dismiss_"]:
-                    if act_id.startswith(prefix):
-                        incident_id = act_id[len(prefix):]
-                        break
-
-            channel_id = body.get("channel", {}).get("id")
-            message_ts = body.get("message", {}).get("ts")
-
-            # Dynamic config reload and permission check
-            cur_config = load_slack_config()
-            team_cfg = cur_config.get("team_roles", {})
-            sim_mode = team_cfg.get("simulation_mode", True)
-            devs = team_cfg.get("developers", [])
-            mgrs = team_cfg.get("managers", [])
-            authorized = set(devs + mgrs)
-
-            if not sim_mode and authorized and "*" not in authorized:
-                if user_name not in authorized and user_id not in authorized:
-                    try:
-                        client.chat_postEphemeral(
-                            channel=channel_id,
-                            user=user_id,
-                            text=f"⚠️ *Access Denied:* <@{user_id}> does not have operational permissions to dismiss or reject incidents."
-                        )
-                    except Exception as ex:
-                        logger.warning(f"Failed to post ephemeral warning: {ex}")
-                    return
-
+        def _process_rejection(incident_id, user_id, user_name, role_name, channel_id, message_ts, client):
             incidents = get_collection("incidents")
             inc = incidents.find_one({"id": incident_id}) if incident_id else None
             pod_name = inc.get("pod_name", "unknown") if inc else "demo-app"
@@ -527,6 +521,13 @@ def _run_socket_mode():
                 except Exception:
                     diag = {}
 
+            now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+            approval_chain = (inc.get("approval_chain") or {}) if inc else {}
+            approval_chain["rejected_by"] = user_id
+            approval_chain["rejected_user"] = user_name
+            approval_chain["rejected_role"] = role_name
+            approval_chain["rejected_timestamp"] = now_str
+
             if incident_id:
                 incidents.update_one(
                     {"id": incident_id},
@@ -534,7 +535,8 @@ def _run_socket_mode():
                         "status": "REJECTED",
                         "resolved": True,
                         "rejected_by": user_id,
-                        "rejected_user": user_name
+                        "rejected_user": user_name,
+                        "approval_chain": approval_chain
                     }}
                 )
 
@@ -543,14 +545,14 @@ def _run_socket_mode():
                 pod_name=pod_name,
                 diagnosis=diag,
                 stage="REJECTED",
-                approval_chain={"rejected_by": user_id}
+                approval_chain=approval_chain
             )
 
             try:
                 client.chat_update(
                     channel=channel_id,
                     ts=message_ts,
-                    text=f"Incident {incident_id} Rejected by @{user_name}",
+                    text=f"Incident {incident_id} Rejected by @{user_name} ({role_name})",
                     blocks=new_blocks
                 )
             except Exception as e:
@@ -560,12 +562,86 @@ def _run_socket_mode():
                 client.chat_postMessage(
                     channel=channel_id,
                     thread_ts=message_ts,
-                    text=f"❌ *Deployment Rejected:* Action canceled by <@{user_id}>. No cluster changes were applied."
+                    text=f"❌ *Deployment Rejected:* Action canceled by <@{user_id}> ({role_name}). Remediation halted and no cluster changes were applied."
                 )
             except Exception as e:
                 logger.error(f"Error posting rejection note: {e}")
 
-        # 4. Backward Compatibility for Legacy approve_* buttons
+        # 3. Stage 1 Developer Dismiss / Rejection Handler
+        # ONLY Developers can dismiss or reject incidents at Stage 1
+        @app.action(re.compile(r"^(dev_reject|dismiss).*"))
+        def handle_dev_rejection(ack, body, client):
+            ack()
+            user_name = body.get("user", {}).get("name", "developer")
+            user_id = body.get("user", {}).get("id", "")
+            action = body.get("actions", [{}])[0]
+            incident_id = action.get("value")
+            act_id = action.get("action_id", "")
+            if not incident_id:
+                for prefix in ["dev_reject_", "dismiss_"]:
+                    if act_id.startswith(prefix):
+                        incident_id = act_id[len(prefix):]
+                        break
+
+            channel_id = body.get("channel", {}).get("id")
+            message_ts = body.get("message", {}).get("ts")
+
+            # Dynamic config reload and role validation
+            cur_config = load_slack_config()
+            team_cfg = cur_config.get("team_roles", {})
+
+            # ONLY Developers can dismiss or reject in Stage 1
+            if not is_user_developer(user_id, user_name, team_cfg):
+                try:
+                    client.chat_postEphemeral(
+                        channel=channel_id,
+                        user=user_id,
+                        text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Developer* role required for Stage 1. Managers and unassigned members cannot dismiss or approve incidents at Stage 1."
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to post ephemeral warning: {ex}")
+                return
+
+            print(f"[SlackBot] Stage 1 Developer Rejection/Dismissal for {incident_id} by @{user_name} ({user_id})")
+            _process_rejection(incident_id, user_id, user_name, "Developer / Service Owner", channel_id, message_ts, client)
+
+        # 4. Stage 2 Manager Rejection / Revision Request Handler
+        # ONLY Managers can reject or request revision at Stage 2
+        @app.action(re.compile(r"^mgr_reject.*"))
+        def handle_mgr_rejection(ack, body, client):
+            ack()
+            user_name = body.get("user", {}).get("name", "manager")
+            user_id = body.get("user", {}).get("id", "")
+            action = body.get("actions", [{}])[0]
+            incident_id = action.get("value")
+            act_id = action.get("action_id", "")
+            if not incident_id:
+                if act_id.startswith("mgr_reject_"):
+                    incident_id = act_id[len("mgr_reject_"):]
+
+            channel_id = body.get("channel", {}).get("id")
+            message_ts = body.get("message", {}).get("ts")
+
+            # Dynamic config reload and role validation
+            cur_config = load_slack_config()
+            team_cfg = cur_config.get("team_roles", {})
+
+            # ONLY Managers can reject in Stage 2
+            if not is_user_manager(user_id, user_name, team_cfg):
+                try:
+                    client.chat_postEphemeral(
+                        channel=channel_id,
+                        user=user_id,
+                        text=f"⚠️ *Role Permission Denied:* <@{user_id}> does not have the *Engineering Manager / CAB* role required for Stage 2. Developers and unassigned members cannot reject or dismiss incidents at Stage 2."
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to post ephemeral warning: {ex}")
+                return
+
+            print(f"[SlackBot] Stage 2 Manager CAB Rejection for {incident_id} by @{user_name} ({user_id})")
+            _process_rejection(incident_id, user_id, user_name, "Engineering Manager / CAB", channel_id, message_ts, client)
+
+        # 5. Backward Compatibility for Legacy approve_* buttons
         @app.action(re.compile(r"^approve.*"))
         def handle_legacy_approval(ack, body, client):
             # Route to dev approval first if not yet approved
