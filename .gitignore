@@ -20,6 +20,7 @@ yarn-error.log*
 backend/.env
 knowledge/mongo_config.json
 knowledge/slack_config.json
+knowledge/github_config.json
 
 # Databases and persistent logs
 *.db

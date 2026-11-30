@@ -481,9 +481,9 @@ export function MainDashboard({ handleLogout, apiUrl = 'http://localhost:8001' }
   const [activeTab, setActiveTab] = useState('cluster')
   const [history, setHistory] = useState([])
   const [stats, setStats] = useState({ total: 0, successful_recoveries: 0, failed_recoveries: 0 })
-  const [repoInput, setRepoInput] = useState('facebook/react')
+  const [repoInput, setRepoInput] = useState('solankiSarvesh/Autohealops')
   const [githubToken, setGithubToken] = useState('')
-    const [githubPRs, setGithubPRs] = useState([])
+  const [githubPRs, setGithubPRs] = useState([])
   const [repoBranches, setRepoBranches] = useState([])
   const [scanBranch, setScanBranch] = useState('')
   const [repoFiles, setRepoFiles] = useState([])
@@ -567,9 +567,23 @@ export function MainDashboard({ handleLogout, apiUrl = 'http://localhost:8001' }
 
   useEffect(() => {
     fetchData()
-    // Try load token from local storage
+    // 1. Check local storage
     const savedToken = localStorage.getItem('gh_token')
-    if (savedToken) setGithubToken(savedToken)
+    if (savedToken && savedToken.startsWith('github_pat_')) {
+      setGithubToken(savedToken)
+    }
+    // 2. Fetch preloaded config from backend API
+    axios.get(`${apiUrl}/api/github/config`).then(res => {
+      if (res.data) {
+        if (res.data.token && (!savedToken || savedToken.startsWith('ghp_'))) {
+          setGithubToken(res.data.token)
+          localStorage.setItem('gh_token', res.data.token)
+        }
+        if (res.data.default_repo) {
+          setRepoInput(res.data.default_repo)
+        }
+      }
+    }).catch(err => console.log('GitHub config notice:', err))
     
     const intv = setInterval(fetchData, 3000)
     return () => clearInterval(intv)
@@ -593,9 +607,12 @@ export function MainDashboard({ handleLogout, apiUrl = 'http://localhost:8001' }
     setIsFetchingRepo(false)
   }
 
-  const saveToken = () => {
+  const saveToken = async () => {
     localStorage.setItem('gh_token', githubToken)
-    alert("GitHub API Token Saved securely to LocalStorage!")
+    try {
+      await axios.post(`${apiUrl}/api/github/config`, { token: githubToken, default_repo: repoInput })
+    } catch(err) {}
+    alert("GitHub API Token Saved securely to LocalStorage and System Config!")
   }
 
   const handleFixPR = async () => {

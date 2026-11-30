@@ -138,6 +138,45 @@ def get_stats():
         "failed_recoveries": failed
     }
 
+GITHUB_CONFIG_PATH = os.path.join(PROJECT_ROOT, "knowledge", "github_config.json")
+
+class GitHubConfigRequest(BaseModel):
+    token: Optional[str] = None
+    default_repo: Optional[str] = None
+
+@app.get("/api/github/config")
+def get_github_config():
+    if os.path.exists(GITHUB_CONFIG_PATH):
+        try:
+            with open(GITHUB_CONFIG_PATH, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "token": "",
+        "default_repo": "solankiSarvesh/Autohealops"
+    }
+
+@app.post("/api/github/config")
+def save_github_config(req: GitHubConfigRequest):
+    data = {"token": "", "default_repo": "solankiSarvesh/Autohealops"}
+    if os.path.exists(GITHUB_CONFIG_PATH):
+        try:
+            with open(GITHUB_CONFIG_PATH, "r") as f:
+                data = json.load(f)
+        except Exception:
+            pass
+    if req.token is not None:
+        data["token"] = req.token
+    if req.default_repo is not None:
+        data["default_repo"] = req.default_repo
+    try:
+        with open(GITHUB_CONFIG_PATH, "w") as f:
+            json.dump(data, f, indent=2)
+        return {"success": True, "message": "GitHub configuration saved."}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 @app.get("/api/github/prs")
 def get_github_prs():
     return github_bot.get_prs()
