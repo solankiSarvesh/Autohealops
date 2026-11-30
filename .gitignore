@@ -35,3 +35,7 @@ uvicorn*.log
 # Minikube and OS artifacts
 .minikube/
 .DS_Store
+
+# Temporary incident runtime data
+backend/app/incidents/data/*.json
+backend/app/incidents/processed/*.json

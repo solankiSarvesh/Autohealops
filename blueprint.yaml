@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: autohealops-backend
+    runtime: python
+    plan: free
+    region: oregon
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.api.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: MONGO_URI
+        value: mongodb+srv://admin:autohealops123@cluster0.qjcsjtj.mongodb.net/autohealops?retryWrites=true&w=majority
+      - key: MONGO_DB_NAME
+        value: autohealops
+      - key: SLACK_CHANNEL
+        value: "#devops-alerts"
+      - key: SIMULATION_MODE
+        value: "false"
+      - key: SLACK_BOT_TOKEN
+        sync: false
+      - key: SLACK_APP_TOKEN
+        sync: false

@@ -34,6 +34,20 @@ def load_slack_config() -> Dict[str, Any]:
                 config.update({k: v for k, v in saved.items() if v is not None})
         except Exception as e:
             logger.warning(f"Failed to read slack_config.json: {e}")
+
+    # Cloud Environment Overrides (Render / Container deployment)
+    if os.getenv("SLACK_BOT_TOKEN"):
+        config["bot_token"] = os.getenv("SLACK_BOT_TOKEN").strip()
+    if os.getenv("SLACK_APP_TOKEN"):
+        config["app_token"] = os.getenv("SLACK_APP_TOKEN").strip()
+    if os.getenv("SLACK_CHANNEL"):
+        config["channel"] = os.getenv("SLACK_CHANNEL").strip()
+    if os.getenv("SLACK_WEBHOOK_URL"):
+        config["webhook_url"] = os.getenv("SLACK_WEBHOOK_URL").strip()
+    if os.getenv("SIMULATION_MODE") is not None:
+        sim_val = os.getenv("SIMULATION_MODE").strip().lower() in ("true", "1", "yes")
+        config.setdefault("team_roles", {})["simulation_mode"] = sim_val
+
     return config
 
 def is_user_developer(user_id: str, user_name: str, team_cfg: dict) -> bool:

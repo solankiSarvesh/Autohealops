@@ -27,6 +27,8 @@ app.add_middleware(
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 INCIDENTS_DIR = os.path.join(PROJECT_ROOT, "backend", "app", "incidents", "data")
+if not os.path.exists(INCIDENTS_DIR):
+    INCIDENTS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "incidents", "data"))
 
 class UserAuth(BaseModel):
     email: str
