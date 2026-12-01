@@ -68,6 +68,14 @@ def get_active_incidents():
 from app.remediation import auto_fixer, rollback
 from app.validation import validator
 
+def _sync_slack_safe(incident_id: str, stage: str, inc_doc: Optional[dict] = None):
+    """Best-effort sync of web approval/rejection state back to Slack incident card(s)."""
+    try:
+        from app.integrations.slack_bot import sync_incident_status_to_slack
+        sync_incident_status_to_slack(incident_id, stage=stage, actor="Web Dashboard", inc_doc=inc_doc)
+    except Exception as e:
+        print(f"[SlackSync] Notice syncing {incident_id} ({stage}): {e}")
+
 @app.post("/api/incidents/{incident_id}/approve")
 def approve_incident(incident_id: str):
     incidents = database.get_collection("incidents")
@@ -84,7 +92,8 @@ def approve_incident(incident_id: str):
 
     # If GitHub scan or code incident, mark resolved directly
     if diagnosis.get("_isGithub") or incident_id.startswith("scan_"):
-        incidents.update_one({"id": incident_id}, {"$set": {"resolved": True}})
+        incidents.update_one({"id": incident_id}, {"$set": {"resolved": True, "status": "RESOLVED"}})
+        _sync_slack_safe(incident_id, "RESOLVED")
         return {"success": True, "message": "Code fix approved and marked resolved!"}
 
     # 1. Execute remediation (write to yaml)
@@ -99,7 +108,8 @@ def approve_incident(incident_id: str):
     is_valid = validator.validate_deployment("/home/vboxuser/student-support-assistant/autohealops", "demo-app")
     
     if is_valid:
-        incidents.update_one({"id": incident_id}, {"$set": {"resolved": True}})
+        incidents.update_one({"id": incident_id}, {"$set": {"resolved": True, "status": "RESOLVED"}})
+        _sync_slack_safe(incident_id, "RESOLVED")
         return {"success": True, "message": "Changes applied and rollout successful!"}
     else:
         rollback.rollback_deployment("/home/vboxuser/student-support-assistant/autohealops", "demo-app")
@@ -469,6 +479,14 @@ def autofix_and_raise_pr(owner: str, repo: str, branch: str, file_path: str, req
     pr_resp = requests.post(f"https://api.github.com/repos/{owner}/{repo}/pulls", headers=headers, json=pr_data)
     
     if pr_resp.status_code == 201:
+        try:
+            incidents = database.get_collection("incidents")
+            open_scans = list(incidents.find({"pod_name": f"GitHub: {repo}/{file_path}", "resolved": False}))
+            for inc in open_scans:
+                incidents.update_one({"id": inc["id"]}, {"$set": {"resolved": True, "status": "RESOLVED"}})
+                _sync_slack_safe(inc["id"], "RESOLVED")
+        except Exception as sync_ex:
+            print(f"[SlackSync] scan/fix sync notice: {sync_ex}")
         return {"success": True, "comment_url": pr_resp.json()["html_url"]}
     else:
         raise HTTPException(status_code=400, detail=f"Failed to create PR: {pr_resp.text}")
@@ -492,15 +510,19 @@ def log_github_fix(req: GithubFixLog):
             "proposed_fix": req.fix_body
         },
         "resolved": True,
+        "status": "RESOLVED",
         "timestamp": time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     }
     incidents.update_one({"id": req.id}, {"$set": inc_doc}, upsert=True)
+    _sync_slack_safe(req.id, "RESOLVED")
     return {"success": True}
 
 @app.delete("/api/incidents/{incident_id}")
 def delete_incident(incident_id: str):
     incidents = database.get_collection("incidents")
+    inc_doc = incidents.find_one({"id": incident_id})
     incidents.delete_one({"id": incident_id})
+    _sync_slack_safe(incident_id, "REJECTED", inc_doc=inc_doc)
     return {"success": True}
 
 # ── SLACK CHATOPS ENDPOINTS ──

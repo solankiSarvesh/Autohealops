@@ -12,6 +12,9 @@ CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'
 
 # In-memory mapping of message thread timestamp -> incident context
 _thread_incident_map: Dict[str, Dict[str, Any]] = {}
+# In-memory mapping of incident_id -> (channel_id, message_ts)
+_incident_message_map: Dict[str, tuple] = {}
+_last_known_channel_id: Optional[str] = None
 
 from datetime import datetime
 
@@ -83,6 +86,15 @@ def is_user_manager(user_id: str, user_name: str, team_cfg: dict) -> bool:
         if u_name_clean and m_clean.lower() == u_name_clean:
             return True
     return False
+
+def _format_slack_actor(actor: str) -> str:
+    """Format Slack user IDs as mentions and external actors (e.g. Web Dashboard) as bold labels."""
+    clean = (actor or "").strip()
+    if not clean:
+        return "System"
+    if re.match(r"^[UW][A-Z0-9]{6,}$", clean):
+        return f"<@{clean}>"
+    return f"*{clean}*"
 
 def build_incident_blocks(
     incident_id: str, 
@@ -223,16 +235,21 @@ def build_incident_blocks(
     elif stage == "RESOLVED":
         dev_info = (approval_chain or {}).get("developer", {})
         mgr_info = (approval_chain or {}).get("manager", {})
-        dev_uid = dev_info.get("user_id", dev_info.get("user", "developer"))
-        mgr_uid = mgr_info.get("user_id", mgr_info.get("user", "manager"))
+        dev_uid = dev_info.get("user_id") or dev_info.get("user") or "developer"
+        mgr_uid = mgr_info.get("user_id") or mgr_info.get("user") or "manager"
+        compliance_line = (
+            "• *Approval Source:* Authorized via Web Dashboard & synced to Slack"
+            if (dev_uid == "Web Dashboard" or mgr_uid == "Web Dashboard")
+            else "• *Compliance:* SOC 2 / ISO 27001 4-Eyes Principle Verified"
+        )
         blocks.append({
             "type": "section",
             "text": {
                 "type": "mrkdwn",
                 "text": f"✅ *Status: APPROVED, AUTHORIZED & RESOLVED*\n"
-                        f"• *L2 Developer Sign-off:* <@{dev_uid}>\n"
-                        f"• *CAB Manager Authorization:* <@{mgr_uid}>\n"
-                        f"• *Compliance:* SOC 2 / ISO 27001 4-Eyes Principle Verified\n"
+                        f"• *L2 Developer Sign-off:* {_format_slack_actor(dev_uid)}\n"
+                        f"• *CAB Manager Authorization:* {_format_slack_actor(mgr_uid)}\n"
+                        f"{compliance_line}\n"
                         f"• *Cluster State:* Remediated & verified healthy in Kubernetes"
             }
         })
@@ -244,7 +261,7 @@ def build_incident_blocks(
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"❌ *Status: DEPLOYMENT REJECTED* by <@{reject_by}>{role_label}\n_Remediation canceled and logged in AutoHealOps audit trail._"
+                "text": f"❌ *Status: DEPLOYMENT REJECTED* by {_format_slack_actor(reject_by)}{role_label}\n_Remediation canceled and logged in AutoHealOps audit trail._"
             }
         })
 
@@ -260,6 +277,7 @@ def build_incident_blocks(
     return blocks
 
 def send_slack_alert(incident_id: str, pod_name: str, diagnosis: Dict[str, Any]) -> bool:
+    global _last_known_channel_id
     config = load_slack_config()
     blocks = build_incident_blocks(incident_id, pod_name, diagnosis)
     fallback_text = f"🚨 AutoHealOps Incident: {pod_name} ({incident_id})"
@@ -276,6 +294,9 @@ def send_slack_alert(incident_id: str, pod_name: str, diagnosis: Dict[str, Any])
                 blocks=blocks
             )
             msg_ts = resp.get("ts")
+            chan_id = resp.get("channel") or channel
+            if chan_id:
+                _last_known_channel_id = chan_id
             if msg_ts:
                 # Save thread_ts -> incident mapping for accurate AI context
                 _thread_incident_map[msg_ts] = {
@@ -283,6 +304,19 @@ def send_slack_alert(incident_id: str, pod_name: str, diagnosis: Dict[str, Any])
                     "pod_name": pod_name,
                     "diagnosis": diagnosis
                 }
+                if incident_id:
+                    _incident_message_map[incident_id] = (chan_id, msg_ts)
+                    try:
+                        from app.db.database import get_collection
+                        get_collection("incidents").update_one(
+                            {"id": incident_id},
+                            {
+                                "$set": {"slack_channel": chan_id, "slack_ts": msg_ts},
+                                "$addToSet": {"slack_messages": {"channel": chan_id, "ts": msg_ts}}
+                            }
+                        )
+                    except Exception as db_ex:
+                        logger.warning(f"Failed to persist Slack message metadata to DB: {db_ex}")
             logger.info(f"Successfully posted alert to Slack channel {channel}")
             return True
         except Exception as e:
@@ -300,6 +334,151 @@ def send_slack_alert(incident_id: str, pod_name: str, diagnosis: Dict[str, Any])
 
     logger.warning("Slack alert not sent: No valid Bot Token or Webhook URL configured.")
     return False
+
+def _message_matches_incident(msg: Dict[str, Any], incident_id: str) -> bool:
+    """Return True if a Slack message's blocks reference the given incident_id."""
+    if not incident_id:
+        return False
+    for b in msg.get("blocks", []):
+        if b.get("type") == "actions":
+            for el in b.get("elements", []):
+                val = el.get("value", "")
+                act_id = el.get("action_id", "")
+                if val == incident_id or act_id.endswith(f"_{incident_id}"):
+                    return True
+        elif b.get("type") == "section":
+            for fld in b.get("fields", []):
+                if f"`{incident_id}`" in fld.get("text", ""):
+                    return True
+    return False
+
+def sync_incident_status_to_slack(
+    incident_id: str,
+    stage: str = "RESOLVED",
+    actor: str = "Web Dashboard",
+    inc_doc: Optional[Dict[str, Any]] = None
+) -> bool:
+    """Update existing Slack incident card(s) when approved or rejected outside Slack."""
+    global _last_known_channel_id
+    config = load_slack_config()
+    bot_token = config.get("bot_token")
+    if not bot_token or not incident_id:
+        return False
+
+    try:
+        from slack_sdk import WebClient
+        from app.db.database import get_collection
+
+        client = WebClient(token=bot_token)
+        incidents = get_collection("incidents")
+        inc = inc_doc or incidents.find_one({"id": incident_id}) or {}
+
+        pod_name = inc.get("pod_name", "AutoHealOps Target")
+        diag = inc.get("diagnosis", {})
+        if isinstance(diag, str):
+            try:
+                diag = json.loads(diag)
+            except Exception:
+                diag = {}
+
+        now_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        approval_chain = dict(inc.get("approval_chain") or {})
+        if stage == "RESOLVED":
+            approval_chain.setdefault("developer", {
+                "user": actor,
+                "user_id": actor,
+                "timestamp": now_str,
+                "role": "Web Dashboard",
+                "status": "VERIFIED"
+            })
+            approval_chain.setdefault("manager", {
+                "user": actor,
+                "user_id": actor,
+                "timestamp": now_str,
+                "role": "Web Dashboard",
+                "status": "AUTHORIZED"
+            })
+            if inc:
+                incidents.update_one(
+                    {"id": incident_id},
+                    {"$set": {"status": "RESOLVED", "resolved": True, "approval_chain": approval_chain}}
+                )
+            summary_text = f"Incident {incident_id}: Approved & Resolved via {actor}"
+            thread_note = f"✅ *Resolved via {actor}:* Fix approved and applied. Action buttons cleared."
+        else:
+            approval_chain["rejected_by"] = actor
+            approval_chain["rejected_role"] = actor
+            approval_chain["rejected_timestamp"] = now_str
+            summary_text = f"Incident {incident_id}: Rejected via {actor}"
+            thread_note = f"❌ *Dismissed via {actor}:* Incident rejected. Action buttons cleared."
+
+        new_blocks = build_incident_blocks(
+            incident_id=incident_id,
+            pod_name=pod_name,
+            diagnosis=diag,
+            stage=stage,
+            approval_chain=approval_chain
+        )
+
+        # Gather known (channel_id, ts) pairs for this incident
+        targets = []
+        seen = set()
+        for entry in inc.get("slack_messages") or []:
+            ch, ts = entry.get("channel"), entry.get("ts")
+            if ch and ts and (ch, ts) not in seen:
+                targets.append((ch, ts))
+                seen.add((ch, ts))
+        if inc.get("slack_channel") and inc.get("slack_ts"):
+            pair = (inc["slack_channel"], inc["slack_ts"])
+            if pair not in seen:
+                targets.append(pair)
+                seen.add(pair)
+        if incident_id in _incident_message_map:
+            pair = _incident_message_map[incident_id]
+            if pair not in seen:
+                targets.append(pair)
+                seen.add(pair)
+
+        # Fallback: scan channel history for older alerts posted before DB tracking
+        if not targets:
+            chan_id = inc.get("slack_channel") or _last_known_channel_id
+            if not chan_id:
+                recent_with_ch = incidents.find_one({"slack_channel": {"$exists": True, "$ne": ""}}, sort=[("timestamp", -1)])
+                if recent_with_ch:
+                    chan_id = recent_with_ch.get("slack_channel")
+            if not chan_id:
+                cfg_ch = config.get("channel", "").strip()
+                if cfg_ch and not cfg_ch.startswith("#"):
+                    chan_id = cfg_ch
+            if chan_id:
+                _last_known_channel_id = chan_id
+                try:
+                    hist = client.conversations_history(channel=chan_id, limit=50)
+                    for m in hist.get("messages", []):
+                        if _message_matches_incident(m, incident_id) and m.get("ts"):
+                            pair = (chan_id, m["ts"])
+                            if pair not in seen:
+                                targets.append(pair)
+                                seen.add(pair)
+                except Exception as hist_ex:
+                    logger.warning(f"Slack history fallback failed for {incident_id}: {hist_ex}")
+
+        updated_any = False
+        for ch, ts in targets:
+            try:
+                client.chat_update(channel=ch, ts=ts, text=summary_text, blocks=new_blocks)
+                updated_any = True
+                try:
+                    client.chat_postMessage(channel=ch, thread_ts=ts, text=thread_note)
+                except Exception:
+                    pass
+            except Exception as upd_ex:
+                logger.warning(f"Failed updating Slack card ({ch}, {ts}) for {incident_id}: {upd_ex}")
+
+        return updated_any
+    except Exception as e:
+        logger.error(f"Error syncing incident {incident_id} status to Slack: {e}")
+        return False
 
 # ── SOCKET MODE LISTENER FOR INTERACTIVE APPROVAL & THREAD CHAT ──
 _bolt_app = None
@@ -321,6 +500,59 @@ def _run_socket_mode():
 
         app = App(token=bot_token)
 
+        def _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client) -> bool:
+            """If incident is already RESOLVED or REJECTED in MongoDB, refresh Slack card and block duplicate actions."""
+            global _last_known_channel_id
+            if channel_id:
+                _last_known_channel_id = channel_id
+            if not inc:
+                return False
+            st = inc.get("status", "")
+            is_resolved = bool(inc.get("resolved")) or st in ("RESOLVED", "REJECTED")
+            if not is_resolved:
+                return False
+
+            final_stage = "REJECTED" if st == "REJECTED" else "RESOLVED"
+            pod_name = inc.get("pod_name", "AutoHealOps Target")
+            diag = inc.get("diagnosis", {})
+            if isinstance(diag, str):
+                try:
+                    diag = json.loads(diag)
+                except Exception:
+                    diag = {}
+            chain = dict(inc.get("approval_chain") or {})
+            if final_stage == "RESOLVED":
+                chain.setdefault("developer", {"user": "Web Dashboard", "user_id": "Web Dashboard"})
+                chain.setdefault("manager", {"user": "Web Dashboard", "user_id": "Web Dashboard"})
+            else:
+                chain.setdefault("rejected_by", inc.get("rejected_by") or "Web Dashboard")
+
+            blocks = build_incident_blocks(
+                incident_id=incident_id or "unknown",
+                pod_name=pod_name,
+                diagnosis=diag,
+                stage=final_stage,
+                approval_chain=chain
+            )
+            try:
+                client.chat_update(
+                    channel=channel_id,
+                    ts=message_ts,
+                    text=f"Incident {incident_id}: Already {final_stage}",
+                    blocks=blocks
+                )
+            except Exception as ex:
+                logger.warning(f"Failed refreshing finalized card: {ex}")
+            try:
+                client.chat_postEphemeral(
+                    channel=channel_id,
+                    user=user_id,
+                    text=f"ℹ️ *Already {final_stage}:* This incident was already {final_stage.lower()} (e.g., via Web Dashboard)."
+                )
+            except Exception:
+                pass
+            return True
+
         # ── REAL-LIFE ENTERPRISE HIERARCHY HANDLERS ──
 
         # 1. Stage 1: Developer Technical Review & Patch Verification
@@ -339,6 +571,11 @@ def _run_socket_mode():
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
 
+            incidents = get_collection("incidents")
+            inc = incidents.find_one({"id": incident_id}) if incident_id else None
+            if _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client):
+                return
+
             # Dynamic config reload and role validation (ONLY Developers can approve at Stage 1)
             cur_config = load_slack_config()
             team_cfg = cur_config.get("team_roles", {})
@@ -355,9 +592,6 @@ def _run_socket_mode():
                 return
 
             print(f"[SlackBot] Stage 1 Developer Review passed for {incident_id} by @{user_name} ({user_id})")
-
-            incidents = get_collection("incidents")
-            inc = incidents.find_one({"id": incident_id}) if incident_id else None
             pod_name = inc.get("pod_name", "unknown") if inc else "demo-app"
             diag = inc.get("diagnosis", {}) if inc else {}
             if isinstance(diag, str):
@@ -432,6 +666,8 @@ def _run_socket_mode():
 
             incidents = get_collection("incidents")
             inc = incidents.find_one({"id": incident_id}) if incident_id else None
+            if _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client):
+                return
             pod_name = inc.get("pod_name", "unknown") if inc else "demo-app"
             diag = inc.get("diagnosis", {}) if inc else {}
             if isinstance(diag, str):
@@ -527,6 +763,8 @@ def _run_socket_mode():
         def _process_rejection(incident_id, user_id, user_name, role_name, channel_id, message_ts, client):
             incidents = get_collection("incidents")
             inc = incidents.find_one({"id": incident_id}) if incident_id else None
+            if _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client):
+                return
             pod_name = inc.get("pod_name", "unknown") if inc else "demo-app"
             diag = inc.get("diagnosis", {}) if inc else {}
             if isinstance(diag, str):
@@ -600,6 +838,11 @@ def _run_socket_mode():
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
 
+            incidents = get_collection("incidents")
+            inc = incidents.find_one({"id": incident_id}) if incident_id else None
+            if _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client):
+                return
+
             # Dynamic config reload and role validation
             cur_config = load_slack_config()
             team_cfg = cur_config.get("team_roles", {})
@@ -635,6 +878,11 @@ def _run_socket_mode():
 
             channel_id = body.get("channel", {}).get("id")
             message_ts = body.get("message", {}).get("ts")
+
+            incidents = get_collection("incidents")
+            inc = incidents.find_one({"id": incident_id}) if incident_id else None
+            if _check_already_finalized(incident_id, inc, channel_id, message_ts, user_id, client):
+                return
 
             # Dynamic config reload and role validation
             cur_config = load_slack_config()
