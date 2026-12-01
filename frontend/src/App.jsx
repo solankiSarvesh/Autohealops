@@ -570,15 +570,15 @@ export function MainDashboard({ handleLogout, apiUrl = 'http://localhost:8001' }
 
   useEffect(() => {
     fetchData()
-    // 1. Check local storage
+    // 1. Check local storage as immediate fallback
     const savedToken = localStorage.getItem('gh_token')
-    if (savedToken && savedToken.startsWith('github_pat_')) {
+    if (savedToken) {
       setGithubToken(savedToken)
     }
-    // 2. Fetch preloaded config from backend API
+    // 2. Sync preloaded config from backend API (overrides stale tokens in localStorage)
     axios.get(`${apiUrl}/api/github/config`).then(res => {
       if (res.data) {
-        if (res.data.token && (!savedToken || savedToken.startsWith('ghp_'))) {
+        if (res.data.token) {
           setGithubToken(res.data.token)
           localStorage.setItem('gh_token', res.data.token)
         }

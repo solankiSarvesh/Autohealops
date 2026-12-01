@@ -190,9 +190,19 @@ def review_github_pr(pr_id: str):
 from app.integrations import real_github
 from app.diagnosis import llm_engine
 
+def _resolve_github_token(provided_token: Optional[str] = None) -> str:
+    """Resolve active GitHub token, preferring configured classic token over stale fine-grained tokens."""
+    token = (provided_token or "").strip()
+    configured = (get_github_config().get("token") or "").strip()
+    if not token:
+        return configured
+    if token.startswith("github_pat_") and configured.startswith("ghp_"):
+        return configured
+    return token
+
 @app.get("/api/github/repos/{owner}/{repo}/prs")
 def get_real_github_prs(owner: str, repo: str, token: str = None):
-    return real_github.fetch_prs(f"{owner}/{repo}", token)
+    return real_github.fetch_prs(f"{owner}/{repo}", _resolve_github_token(token))
 
 @app.post("/api/github/repos/{owner}/{repo}/prs/{pr_id}/review")
 def review_real_github_pr(owner: str, repo: str, pr_id: str):
@@ -245,8 +255,9 @@ def fix_real_github_pr(owner: str, repo: str, pr_id: str, req: PRFixRequest):
     # 3. Post a comment on the PR with the fix using the user's token
     comment_body = f"### 🤖 AutoHealOps AI Code Review & Fix\n\nI analyzed this Pull Request and found potential issues. Here is the proposed fix:\n\n```\n{proposed_fix}\n```"
     
+    token = _resolve_github_token(req.token)
     headers = {
-        "Authorization": f"token {req.token}",
+        "Authorization": f"token {token}",
         "Accept": "application/vnd.github.v3+json"
     }
     
@@ -271,7 +282,8 @@ class ScanRequest(BaseModel):
 def get_branches(owner: str, repo: str, token: str = None):
     import requests
     headers = {"Accept": "application/vnd.github.v3+json"}
-    if token: headers["Authorization"] = f"token {token}"
+    resolved = _resolve_github_token(token)
+    if resolved: headers["Authorization"] = f"token {resolved}"
     resp = requests.get(f"https://api.github.com/repos/{owner}/{repo}/branches", headers=headers)
     if resp.status_code == 200:
         return [b["name"] for b in resp.json()]
@@ -281,7 +293,8 @@ def get_branches(owner: str, repo: str, token: str = None):
 def get_tree(owner: str, repo: str, branch: str, token: str = None):
     import requests
     headers = {"Accept": "application/vnd.github.v3+json"}
-    if token: headers["Authorization"] = f"token {token}"
+    resolved = _resolve_github_token(token)
+    if resolved: headers["Authorization"] = f"token {resolved}"
     resp = requests.get(f"https://api.github.com/repos/{owner}/{repo}/git/trees/{branch}?recursive=1", headers=headers)
     if resp.status_code == 200:
         tree = resp.json().get("tree", [])
@@ -292,7 +305,8 @@ def get_tree(owner: str, repo: str, branch: str, token: str = None):
 def scan_file(owner: str, repo: str, branch: str, file_path: str, req: ScanRequest):
     import requests
     headers = {"Accept": "application/vnd.github.v3+json"}
-    if req.token: headers["Authorization"] = f"token {req.token}"
+    resolved = _resolve_github_token(req.token)
+    if resolved: headers["Authorization"] = f"token {resolved}"
     
     url = f"https://api.github.com/repos/{owner}/{repo}/contents/{file_path}?ref={branch}"
     resp = requests.get(url, headers=headers)
@@ -400,25 +414,32 @@ def scan_file(owner: str, repo: str, branch: str, file_path: str, req: ScanReque
 @app.post("/api/github/repos/{owner}/{repo}/scan/fix")
 def autofix_and_raise_pr(owner: str, repo: str, branch: str, file_path: str, req: ScanRequest):
     import requests
+    token = _resolve_github_token(req.token)
     headers = {
         "Accept": "application/vnd.github.v3+json",
-        "Authorization": f"token {req.token}"
+        "Authorization": f"token {token}"
     }
     
     # 1. Get current SHA of branch
     ref_url = f"https://api.github.com/repos/{owner}/{repo}/git/ref/heads/{branch}"
     ref_resp = requests.get(ref_url, headers=headers)
+    if ref_resp.status_code != 200:
+        raise HTTPException(status_code=400, detail=f"Failed to read branch '{branch}': {ref_resp.text}")
     main_sha = ref_resp.json()["object"]["sha"]
     
     # 2. Create new branch
     new_branch = f"autoheal-fix-{int(time.time())}"
-    requests.post(f"https://api.github.com/repos/{owner}/{repo}/git/refs", headers=headers, json={
+    branch_resp = requests.post(f"https://api.github.com/repos/{owner}/{repo}/git/refs", headers=headers, json={
         "ref": f"refs/heads/{new_branch}", "sha": main_sha
     })
+    if branch_resp.status_code not in (200, 201):
+        raise HTTPException(status_code=400, detail=f"Failed to create branch '{new_branch}': {branch_resp.text}")
     
     # 3. Get file content
     file_url = f"https://api.github.com/repos/{owner}/{repo}/contents/{file_path}?ref={branch}"
     file_resp = requests.get(file_url, headers=headers)
+    if file_resp.status_code != 200:
+        raise HTTPException(status_code=400, detail=f"Failed to fetch '{file_path}': {file_resp.text}")
     file_sha = file_resp.json()["sha"]
     old_content = base64.b64decode(file_resp.json()["content"]).decode("utf-8")
     
@@ -429,12 +450,14 @@ def autofix_and_raise_pr(owner: str, repo: str, branch: str, file_path: str, req
         fixed_content = old_content + f"\n// AutoHealOps: Scanned and optimized at {int(time.time())}\n"
     
     # 4. Commit to new branch
-    requests.put(f"https://api.github.com/repos/{owner}/{repo}/contents/{file_path}", headers=headers, json={
+    commit_resp = requests.put(f"https://api.github.com/repos/{owner}/{repo}/contents/{file_path}", headers=headers, json={
         "message": f"🤖 AutoHealOps AI: Fixed vulnerability in {file_path}",
         "content": base64.b64encode(fixed_content.encode("utf-8")).decode("utf-8"),
         "sha": file_sha,
         "branch": new_branch
     })
+    if commit_resp.status_code not in (200, 201):
+        raise HTTPException(status_code=400, detail=f"Failed to commit fix to '{new_branch}': {commit_resp.text}")
     
     # 5. Create Pull Request
     pr_data = {
